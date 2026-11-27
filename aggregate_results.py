@@ -1,8 +1,47 @@
+import os
 import sys
-import csv
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import pandas as pd
+
+# Numerical-granularity smells produced by scripts_dissertacao/right_test_smell.py,
+# laid out as <SMELLS_DIR>/<model_dir>/<strategy>.csv.
+SMELLS_DIR = Path(os.environ.get("SMELLS_DIR", Path.home() / "Documents/Writing/smells"))
+SMELL_KEY = ["model", "prompt_type", "sut_project", "focal_class", "focal_method"]
+PERCENTILES = [25, 50, 75, 90, 95]
+
+PROMPT_TYPES = {
+    "zs": "zero_shot",
+    "fs": "few_shot",
+    "cot": "chain_of_thought",
+    "as": "anti_smell",
+}
+
+STRATEGY_LABELS = {
+    "as": "cot com instruções anti smell",
+    "cot": "cot",
+    "fs": "few shot",
+    "zs": "zero shot",
+}
+
+AGG_FIELDS = [
+    "Modelo",
+    "tipo de prompt",
+    "taxa de compilação",
+    "cobertura por linha média",
+    "cobertura por ramo média",
+    "avg_mutation_score",
+    "avg_ccn",
+    "avg_nloc",
+    "avg_smell_count",
+    "avg_smell_density",
+    "smell_p25",
+    "smell_p50",
+    "smell_p75",
+    "smell_p90",
+    "smell_p95",
+]
 
 
 def compute_metrics(df: pd.DataFrame) -> dict:
@@ -39,18 +78,6 @@ def compute_metrics(df: pd.DataFrame) -> dict:
 
     ccn_avg, ccn_min, ccn_max = _stat("avg_ccn")
     nloc_avg, nloc_min, nloc_max = _stat("avg_nloc")
-    smell_avg, smell_min, smell_max = _stat("smell_count")
-    density_avg, density_min, density_max = _stat("smell_density")
-
-    no_smell = int((compiled_df["smell_count"] == 0).sum()) if "smell_count" in compiled_df.columns and n_compiled > 0 else 0
-    no_smell_pct = no_smell / n_compiled * 100 if n_compiled > 0 else 0.0
-
-    pcts = {}
-    if "smell_count" in compiled_df.columns and n_compiled > 0:
-        q = compiled_df["smell_count"].quantile([0.25, 0.50, 0.75, 0.90, 0.95])
-        pcts = {k: q[k] for k in [0.25, 0.50, 0.75, 0.90, 0.95]}
-    else:
-        pcts = {k: float("nan") for k in [0.25, 0.50, 0.75, 0.90, 0.95]}
 
     return {
         "total": total,
@@ -82,55 +109,134 @@ def compute_metrics(df: pd.DataFrame) -> dict:
         "avg_nloc": round(nloc_avg, 6) if not pd.isna(nloc_avg) else "",
         "min_nloc": round(nloc_min, 6) if not pd.isna(nloc_min) else "",
         "max_nloc": round(nloc_max, 6) if not pd.isna(nloc_max) else "",
-        "avg_smell_count": round(smell_avg, 6) if not pd.isna(smell_avg) else "",
-        "min_smell_count": round(smell_min, 6) if not pd.isna(smell_min) else "",
-        "max_smell_count": round(smell_max, 6) if not pd.isna(smell_max) else "",
-        "avg_smell_density": round(density_avg, 6) if not pd.isna(density_avg) else "",
-        "min_smell_density": round(density_min, 6) if not pd.isna(density_min) else "",
-        "max_smell_density": round(density_max, 6) if not pd.isna(density_max) else "",
-        "tests_without_smells": no_smell,
-        "tests_without_smells_pct": round(no_smell_pct, 4),
-        "smell_p25": pcts[0.25] if not pd.isna(pcts[0.25]) else "",
-        "smell_p50": pcts[0.50] if not pd.isna(pcts[0.50]) else "",
-        "smell_p75": pcts[0.75] if not pd.isna(pcts[0.75]) else "",
-        "smell_p90": pcts[0.90] if not pd.isna(pcts[0.90]) else "",
-        "smell_p95": pcts[0.95] if not pd.isna(pcts[0.95]) else "",
     }
 
 
-def aggregate(results_dir: str, output_path: str) -> None:
+def _model_folder(csv_file: Path, root: Path) -> str:
+    parts = csv_file.relative_to(root).parts
+    return parts[0] if len(parts) > 1 else ""
+
+
+def folder_models(csv_files: list[Path], root: Path) -> dict[str, str]:
+    """Returns, per model folder, the model id that appears most often across its CSVs."""
+    counts: dict[str, Counter] = defaultdict(Counter)
+    for csv_file in csv_files:
+        df = pd.read_csv(csv_file, usecols=lambda c: c == "model")
+        if "model" in df.columns:
+            counts[_model_folder(csv_file, root)].update(df["model"].dropna())
+    return {folder: c.most_common(1)[0][0] for folder, c in counts.items() if c}
+
+
+def restrict_to_condition(df: pd.DataFrame, model: str | None, prompt_type: str | None) -> pd.DataFrame:
+    """Keeps only the rows of the expected model and prompt type (when known)."""
+    if model is not None and "model" in df.columns:
+        df = df[df["model"] == model]
+    if prompt_type is not None and "prompt_type" in df.columns:
+        df = df[df["prompt_type"] == prompt_type]
+    return df
+
+
+def numerical_smells_path(model_dir: str, strategy: str) -> Path:
+    return SMELLS_DIR / model_dir / f"{strategy.split('_')[0]}.csv"
+
+
+def numerical_smell_metrics(compiled: pd.DataFrame, smells: pd.DataFrame | None) -> dict:
+    """Smell metrics of the compiled tests, taken from the numerical-granularity smells.
+
+    The boolean-granularity smell columns written by evaluator.py are never used.
+    Smells are matched to the compiled cases by (model, prompt_type, sut_project,
+    focal_class, focal_method); compiled cases without a match are excluded and counted.
+    Percentiles refer to the distribution of the smell density.
+    """
+    blank = {"avg_smell_count": "", "avg_smell_density": ""}
+    blank.update({f"smell_p{p}": "" for p in PERCENTILES})
+    keys = compiled[SMELL_KEY].drop_duplicates()
+    if smells is None:
+        return {**blank, "smell_unmatched": len(keys)}
+
+    matched = smells.merge(keys, on=SMELL_KEY, how="inner")
+    found = keys.merge(smells[SMELL_KEY].drop_duplicates(), on=SMELL_KEY, how="inner")
+    unmatched = len(keys) - len(found)
+    if matched.empty:
+        return {**blank, "smell_unmatched": unmatched}
+
+    density = matched["smell_density_num"]
+    quantiles = density.quantile([p / 100 for p in PERCENTILES])
+    result = {
+        "avg_smell_count": round(matched["smell_count_num"].mean(), 6),
+        "avg_smell_density": round(density.mean(), 6),
+        "smell_unmatched": unmatched,
+    }
+    result.update({f"smell_p{p}": round(quantiles[p / 100], 6) for p in PERCENTILES})
+    return result
+
+
+def aggregate(results_dir: str, output_path: str, models: set[str] | None = None) -> None:
     root = Path(results_dir)
     csv_files = sorted(root.rglob("*.csv"))
+    if models:
+        csv_files = [f for f in csv_files if _model_folder(f, root) in models]
     if not csv_files:
         print(f"No CSV files found under {root}")
         return
 
+    expected_models = folder_models(csv_files, root)
+
     rows = []
     for csv_file in csv_files:
-        relative = csv_file.relative_to(root)
-        parts = relative.parts
-        model_id = parts[0] if len(parts) > 1 else ""
+        model_id = _model_folder(csv_file, root)
         prompt_type = csv_file.stem
 
         df = pd.read_csv(csv_file)
+        expected_model = expected_models.get(model_id)
+        expected_prompt = PROMPT_TYPES.get(prompt_type.split("_")[0])
+        if expected_prompt is None:
+            print(f"  {model_id}/{prompt_type}: unknown strategy, prompt type not filtered")
 
-        model_name = ""
-        if "model" in df.columns and len(df) > 0:
-            model_name = df["model"].iloc[0]
+        selected = restrict_to_condition(df, expected_model, expected_prompt)
+        dropped = len(df) - len(selected)
+        if dropped:
+            print(f"  {model_id}/{prompt_type}: dropped {dropped} rows of other models or prompt types")
+        if selected.empty:
+            print(f"  {model_id}/{prompt_type}: no rows left, skipped")
+            continue
+        df = selected
+
+        model_name = expected_model or ""
 
         metrics = compute_metrics(df)
-        row = {"model_id": model_id, "model_name": model_name, "prompt_type": prompt_type, "file": str(relative)}
-        row.update(metrics)
+        print(f"  {model_id}/{prompt_type}: total={metrics['total']}, compiled={metrics['compiled']}, cov_eval={metrics['cov_evaluated']}")
+
+        smells_path = numerical_smells_path(model_id, prompt_type)
+        smells = None
+        if smells_path.is_file():
+            smells = restrict_to_condition(pd.read_csv(smells_path), expected_model, expected_prompt)
+        else:
+            print(f"  {model_id}/{prompt_type}: {smells_path} not found, smell columns left empty")
+        smell_metrics = numerical_smell_metrics(df[df["compiles"] == True], smells)
+        if smells is not None and smell_metrics["smell_unmatched"]:
+            print(f"  {model_id}/{prompt_type}: {smell_metrics['smell_unmatched']} compiled cases without numerical smells, excluded from the smell columns")
+
+        row = {
+            "Modelo": model_name,
+            "tipo de prompt": STRATEGY_LABELS.get(prompt_type, prompt_type),
+            "taxa de compilação": metrics["compile_rate_pct"],
+            "cobertura por linha média": metrics["avg_line_coverage"],
+            "cobertura por ramo média": metrics["avg_branch_coverage"],
+            "avg_mutation_score": metrics["avg_mutation_score"],
+            "avg_ccn": metrics["avg_ccn"],
+            "avg_nloc": metrics["avg_nloc"],
+        }
+        row.update({field: smell_metrics[field] for field in AGG_FIELDS if field in smell_metrics})
         rows.append(row)
 
-    out_df = pd.DataFrame(rows)
+    out_df = pd.DataFrame(rows, columns=AGG_FIELDS)
     out_df.to_csv(output_path, index=False)
     print(f"Saved {len(rows)} rows to {output_path}")
-    for r in rows:
-        print(f"  {r['model_id']}/{r['prompt_type']}: total={r['total']}, compiled={r['compiled']}, cov_eval={r['cov_evaluated']}")
 
 
 if __name__ == "__main__":
     results_dir = sys.argv[1] if len(sys.argv) > 1 else "experiments/results"
     output_path = sys.argv[2] if len(sys.argv) > 2 else "experiments/aggregated_metrics.csv"
-    aggregate(results_dir, output_path)
+    models = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else None
+    aggregate(results_dir, output_path, models)

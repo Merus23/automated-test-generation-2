@@ -1,17 +1,3 @@
-"""
-Model Manager — Manages local and remote LLMs for Java test generation.
-
-Usage:
-    from model_manager import ModelManager
-    manager = ModelManager()
-
-    # Local model (default)
-    code = manager.run_from_file("Qwen_Qwen3-0.5B", "output/prompt.txt")
-
-    # Remote model via OpenRouter
-    code = manager.run_from_file("openai/gpt-4o", "output/prompt.txt", backend="remote")
-"""
-
 import gc
 import json
 import os
@@ -116,6 +102,10 @@ class ModelManager:
         generated_ids = self._model.generate(
             **model_inputs,
             max_new_tokens=2048,
+            do_sample=True,
+            temperature=1.0,
+            top_p=1.0,
+            top_k=0,
         )
         output_ids = generated_ids[0][len(model_inputs.input_ids[0]):]
 

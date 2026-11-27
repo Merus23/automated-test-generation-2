@@ -1,26 +1,3 @@
-"""
-Evaluator — Metrics pipeline for LLM-generated Java tests.
-
-Runs five metrics in order for each generated test:
-  1. Compilability (gate)   — javac
-  2. Readability            — Lizard (CCN + NLOC)
-  3. Test Smells            — TsDetect
-  4. Coverage               — JaCoCo via Maven
-  5. Mutation Score         — PIT via Maven
-
-A composite quality score is computed from the results.
-
-Usage:
-    from evaluator import evaluate_test, evaluate_batch
-    result = evaluate_test("generated_tests/1_tullibee/Foo_calcTotal_abc123/")
-    evaluate_batch("generated_tests/", "evaluation_results.csv")
-
-Environment variables:
-    SF110_DIR              — Path to SF110 corpus root.
-    EVAL_PIT_CONCURRENCY   — Max parallel PIT runs (default: 1).
-                             Lower = less RAM; higher = faster but heavier.
-"""
-
 import csv
 import json
 import os
@@ -649,6 +626,7 @@ def check_test_smells(test_java_path: str, sut_class_path: str) -> dict:
         with open(input_csv, "w", encoding="utf-8") as f:
             f.write(f"eval,{test_java_path},{sut_class_path}\n")
 
+        # No `-g` flag: TsDetect falls back to `boolean` granularity (see module docstring).
         result = subprocess.run(
             ["java", "-jar", str(TSDETECT_JAR), "-f", str(input_csv), "-o", str(output_csv)],
             capture_output=True,
